@@ -1,9 +1,11 @@
 # Prank Box
 
 Battery-powered ESP32-C3 prank box.  
-Motion (via GY-521 MPU-6050) wakes the board and arms an arcade button.  
+Motion (via GY-61 ADXL335 analog accelerometer) keeps the board awake and arms an arcade button.  
 Pressing the button while armed plays a random MP3 from a DFPlayer Mini SD card.  
 The button is ignored until the track finishes. After a period of rest the board returns to deep sleep.
+
+**Note:** The GY-61 has analog outputs only (no digital interrupt). The sketch uses short timer wakes to poll the axes. True zero-current motion wake needs an external comparator circuit.
 
 ## Hardware
 
@@ -11,7 +13,7 @@ The button is ignored until the track finishes. After a period of rest the board
 |------------------------|--------------------------------------------|
 | ESP32-C3               | Super Mini or similar                      |
 | DFPlayer Mini          | + microSD with MP3 files + small speaker   |
-| GY-521 MPU-6050        | Accelerometer / motion interrupt           |
+| GY-61 (ADXL335)        | Analog 3-axis accelerometer                |
 | Arcade button          | Momentary, normally open to GND            |
 | Battery                | LiPo / Li-ion + appropriate charger/protection |
 
@@ -20,15 +22,16 @@ The button is ignored until the track finishes. After a period of rest the board
 | Signal          | GPIO | Connection                     |
 |-----------------|------|--------------------------------|
 | Button          | 3    | Button to GND (internal pull-up) |
-| MPU SDA         | 6    | MPU SDA                        |
-| MPU SCL         | 7    | MPU SCL                        |
-| MPU INT         | 0    | MPU INT (active-low wake)      |
+| Accel X         | 0    | GY-61 XOUT (ADC1)              |
+| Accel Y         | 1    | GY-61 YOUT (ADC1)              |
+| Accel Z         | 2    | GY-61 ZOUT (ADC1)              |
 | DFPlayer TX     | 10   | ESP TX → DF RX                 |
 | DFPlayer RX     | 4    | ESP RX ← DF TX                 |
 | DF BUSY         | 5    | Optional (LOW while playing)   |
 | Power / GND     | —    | Common 3.3 V / GND             |
 
-Adjust the constants at the top of the sketch if your board layout differs.
+Adjust the constants at the top of the sketch if your board layout differs.  
+Prefer ADC1 pins (GPIO 0–4) for the accelerometer.
 
 ## SD Card
 
@@ -42,9 +45,6 @@ Adjust the constants at the top of the sketch if your board layout differs.
 Install via Arduino Library Manager:
 
 - **DFRobotDFPlayerMini**
-- **Adafruit MPU6050**
-- **Adafruit Unified Sensor**
-- **Adafruit BusIO**
 
 ## Board Settings
 
@@ -53,12 +53,14 @@ Install via Arduino Library Manager:
 
 ## Operation
 
-1. Power on → button is armed.
-2. Shake / move the box → stays awake and armed.
+1. Power on → baseline calibrated, button armed.
+2. Move / shake the box → stays awake and armed.
 3. Press button → random track plays, button disabled.
 4. Track ends → button re-armed.
 5. No motion for 30 s (configurable) → deep sleep.
-6. Motion on MPU INT → wake and re-arm.
+6. Every 2 s the board wakes briefly, samples the GY-61; motion keeps it awake, rest returns to sleep.
+
+Tune `MOTION_THRESHOLD` and `WAKE_INTERVAL_MS` in the sketch for sensitivity vs battery life.
 
 ## Files
 

@@ -2,62 +2,66 @@
  * Prank Box - ESP32-C3
  * Battery-powered box with:
  * - Arcade button (armed only after motion)
- * - GY-521 MPU-6050 (motion wake + rest detection)
+ * - GY-61 ADXL335 analog accelerometer (motion detection by sampling)
  * - DFPlayer Mini + SD card + speaker (random MP3)
  *
  * Behavior:
- * - ESP sleeps (deep sleep) when at rest for REST_TIMEOUT_MS
- * - Motion on MPU wakes ESP and arms the button
+ * - ESP deep-sleeps when at rest
+ * - Wakes periodically (timer) to sample the ADXL335
+ * - If motion is detected it stays awake and arms the button
  * - Button press while armed plays a random track
  * - Button ignored while track is playing
- * - After rest, sleeps again
+ * - After rest timeout, returns to deep sleep
  *
- * Libraries required (Arduino Library Manager):
+ * Note: GY-61 has no digital interrupt. True zero-current motion wake
+ * requires an external comparator. This version uses short timer wakes
+ * to poll the analog axes (low average power).
+ *
+ * Libraries required:
  * - DFRobotDFPlayerMini
- * - Adafruit MPU6050
- * - Adafruit Unified Sensor
- * - Adafruit BusIO
  *
  * Board: ESP32C3 Dev Module (or Super Mini)
  * Tools -> USB CDC On Boot = Enabled
  *
- * Pin assignments (adjust if needed for your board):
+ * Pin assignments (ESP32-C3 ADC1 pins preferred):
  * Button     : GPIO 3  (to GND, internal pull-up)
- * MPU SDA    : GPIO 6
- * MPU SCL    : GPIO 7
- * MPU INT    : GPIO 0  (active-low motion interrupt for deep-sleep wake)
- * DFPlayer RX: GPIO 10 (connect to DF TX? Wait: ESP TX -> DF RX)
- * DFPlayer TX: GPIO 4  (ESP RX <- DF TX)
- * DF BUSY    : GPIO 5  (optional but recommended, low while playing)
+ * Accel X    : GPIO 0
+ * Accel Y    : GPIO 1
+ * Accel Z    : GPIO 2
+ * DFPlayer TX: GPIO 10 (ESP TX -> DF RX)
+ * DFPlayer RX: GPIO 4  (ESP RX <- DF TX)
+ * DF BUSY    : GPIO 5  (optional, LOW while playing)
  */
 
 #include <Arduino.h>
-#include <Wire.h>
-#include <Adafruit_MPU6050.h>
-#include <Adafruit_Sensor.h>
 #include "DFRobotDFPlayerMini.h"
 #include "esp_sleep.h"
 
 // ==================== PINS ====================
-const int PIN_BUTTON     = 3;
-const int PIN_MPU_SDA    = 6;
-const int PIN_MPU_SCL    = 7;
-const int PIN_MPU_INT    = 0;   // Must support deep-sleep wake
-const int PIN_DF_TX      = 10;  // ESP TX  -> DFPlayer RX
-const int PIN_DF_RX      = 4;   // ESP RX  <- DFPlayer TX
-const int PIN_DF_BUSY    = 5;   // DF BUSY pin (LOW = playing)
+const int PIN_BUTTON   = 3;
+const int PIN_ACCEL_X  = 0;   // ADC1
+const int PIN_ACCEL_Y  = 1;   // ADC1
+const int PIN_ACCEL_Z  = 2;   // ADC1
+const int PIN_DF_TX    = 10;  // ESP TX  -> DFPlayer RX
+const int PIN_DF_RX    = 4;   // ESP RX  <- DFPlayer TX
+const int PIN_DF_BUSY  = 5;
 
-// ==================== TIMING ====================
-const unsigned long REST_TIMEOUT_MS   = 30000;  // 30 s of no motion -> sleep
-const unsigned long MOTION_THRESHOLD  = 200;    // raw accel delta (tune)
+// ==================== TIMING / THRESHOLDS ====================
+const unsigned long REST_TIMEOUT_MS   = 30000;   // no motion while awake -> sleep
+const unsigned long WAKE_INTERVAL_MS  = 2000;    // timer wake while sleeping
+const int           MOTION_THRESHOLD  = 80;      // ADC counts deviation (tune)
 const unsigned long DEBOUNCE_MS       = 50;
 
 // ==================== OBJECTS ====================
-Adafruit_MPU6050 mpu;
 DFRobotDFPlayerMini myDFPlayer;
 HardwareSerial DFSerial(1);
 
-// ==================== STATE ====================
+// ==================== STATE (survives deep sleep) ====================
+RTC_DATA_ATTR int baselineX = 0;
+RTC_DATA_ATTR int baselineY = 0;
+RTC_DATA_ATTR int baselineZ = 0;
+RTC_DATA_ATTR bool baselineValid = false;
+
 bool buttonArmed = false;
 bool playing     = false;
 unsigned long lastMotionTime = 0;
@@ -65,34 +69,44 @@ unsigned long lastButtonCheck = 0;
 int totalFiles = 0;
 
 // ==================== HELPERS ====================
-void configureMPUMotionInterrupt() {
-  // Basic motion detection so INT goes low on movement
-  mpu.setMotionDetectionThreshold(2);   // sensitivity (lower = more sensitive)
-  mpu.setMotionDetectionDuration(5);
-  mpu.setInterruptPinLatch(true);
-  mpu.setInterruptPinPolarity(true);    // active low
-  mpu.setMotionInterrupt(true);
+void readAccel(int &x, int &y, int &z) {
+  x = analogRead(PIN_ACCEL_X);
+  y = analogRead(PIN_ACCEL_Y);
+  z = analogRead(PIN_ACCEL_Z);
+}
+
+void updateBaseline() {
+  int x, y, z;
+  long sx = 0, sy = 0, sz = 0;
+  const int samples = 8;
+  for (int i = 0; i < samples; i++) {
+    readAccel(x, y, z);
+    sx += x; sy += y; sz += z;
+    delay(5);
+  }
+  baselineX = sx / samples;
+  baselineY = sy / samples;
+  baselineZ = sz / samples;
+  baselineValid = true;
 }
 
 bool isMotionDetected() {
-  sensors_event_t a, g, temp;
-  mpu.getEvent(&a, &g, &temp);
-  float mag = sqrt(a.acceleration.x * a.acceleration.x +
-                   a.acceleration.y * a.acceleration.y +
-                   a.acceleration.z * a.acceleration.z);
-  // Simple threshold around 1g + noise
-  return (fabs(mag - 9.8) > 1.5);
+  if (!baselineValid) {
+    updateBaseline();
+    return false;
+  }
+  int x, y, z;
+  readAccel(x, y, z);
+  int dx = abs(x - baselineX);
+  int dy = abs(y - baselineY);
+  int dz = abs(z - baselineZ);
+  return (dx > MOTION_THRESHOLD || dy > MOTION_THRESHOLD || dz > MOTION_THRESHOLD);
 }
 
 void goToSleep() {
   Serial.println("Rest detected – entering deep sleep");
   Serial.flush();
-
-  // Arm MPU interrupt for wake
-  configureMPUMotionInterrupt();
-  delay(50);
-
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_MPU_INT, 0);  // wake on LOW
+  esp_sleep_enable_timer_wakeup(WAKE_INTERVAL_MS * 1000ULL);
   esp_deep_sleep_start();
 }
 
@@ -103,13 +117,11 @@ void playRandomTrack() {
   Serial.println(track);
   myDFPlayer.play(track);
   playing = true;
-  buttonArmed = false;  // disable until done
+  buttonArmed = false;
 }
 
 bool isPlaying() {
-  // Prefer BUSY pin if wired
   if (digitalRead(PIN_DF_BUSY) == LOW) return true;
-  // Fallback: check library messages
   if (myDFPlayer.available()) {
     uint8_t type = myDFPlayer.readType();
     if (type == DFPlayerPlayFinished) return false;
@@ -120,12 +132,13 @@ bool isPlaying() {
 // ==================== SETUP ====================
 void setup() {
   Serial.begin(115200);
-  delay(500);
+  delay(300);
   Serial.println("\n=== Prank Box awake ===");
 
-  // Button
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   pinMode(PIN_DF_BUSY, INPUT_PULLUP);
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
 
   // DFPlayer
   DFSerial.begin(9600, SERIAL_8N1, PIN_DF_RX, PIN_DF_TX);
@@ -139,27 +152,31 @@ void setup() {
     Serial.println(totalFiles);
   }
 
-  // MPU-6050
-  Wire.begin(PIN_MPU_SDA, PIN_MPU_SCL);
-  if (!mpu.begin(0x68, &Wire)) {
-    Serial.println("MPU6050 not found");
+  // Check why we woke
+  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  if (cause == ESP_SLEEP_WAKEUP_TIMER) {
+    if (isMotionDetected()) {
+      Serial.println("Motion detected – staying awake, button ARMED");
+      buttonArmed = true;
+      lastMotionTime = millis();
+      updateBaseline();   // refresh rest baseline
+    } else {
+      Serial.println("No motion – back to sleep");
+      goToSleep();
+    }
   } else {
-    Serial.println("MPU6050 OK");
-    mpu.setAccelerometerRange(MPU6050_RANGE_4_G);
-    configureMPUMotionInterrupt();
+    // First boot or other
+    Serial.println("Boot – calibrating baseline, button ARMED");
+    updateBaseline();
+    buttonArmed = true;
+    lastMotionTime = millis();
   }
-
-  // On any wake (boot or interrupt) arm the button
-  buttonArmed = true;
-  lastMotionTime = millis();
-  Serial.println("Button ARMED – press to play random track");
 }
 
 // ==================== LOOP ====================
 void loop() {
   unsigned long now = millis();
 
-  // --- Motion detection (keeps awake / resets timer) ---
   if (isMotionDetected()) {
     lastMotionTime = now;
     if (!buttonArmed && !playing) {
@@ -168,7 +185,6 @@ void loop() {
     }
   }
 
-  // --- Button handling ---
   if (buttonArmed && !playing && (now - lastButtonCheck > DEBOUNCE_MS)) {
     lastButtonCheck = now;
     if (digitalRead(PIN_BUTTON) == LOW) {
@@ -176,15 +192,14 @@ void loop() {
     }
   }
 
-  // --- Track finished? ---
   if (playing && !isPlaying()) {
     playing = false;
-    buttonArmed = true;  // re-arm after track ends
+    buttonArmed = true;
     Serial.println("Track finished – button re-armed");
     lastMotionTime = now;
+    updateBaseline();
   }
 
-  // --- Rest timeout -> sleep ---
   if (!playing && (now - lastMotionTime > REST_TIMEOUT_MS)) {
     goToSleep();
   }
