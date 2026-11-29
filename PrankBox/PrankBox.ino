@@ -51,6 +51,7 @@ const unsigned long REST_TIMEOUT_MS   = 30000;   // no motion while awake -> sle
 const unsigned long WAKE_INTERVAL_MS  = 2000;    // timer wake while sleeping
 const int           MOTION_THRESHOLD  = 80;      // ADC counts deviation (tune)
 const unsigned long DEBOUNCE_MS       = 50;
+const int           FALLBACK_TRACKS   = 10;      // used if file count fails
 
 // ==================== OBJECTS ====================
 DFRobotDFPlayerMini myDFPlayer;
@@ -142,12 +143,26 @@ void setup() {
 
   // DFPlayer
   DFSerial.begin(9600, SERIAL_8N1, PIN_DF_RX, PIN_DF_TX);
+  delay(100);
   if (!myDFPlayer.begin(DFSerial, false, true)) {
     Serial.println("DFPlayer init failed – check wiring / SD card");
   } else {
     Serial.println("DFPlayer OK");
+    delay(500);                          // let module finish init
+    myDFPlayer.outputDevice(DFPLAYER_DEVICE_SD);
+    delay(200);
     myDFPlayer.volume(25);
+
     totalFiles = myDFPlayer.readFileCounts();
+    if (totalFiles < 1) {
+      // retry once
+      delay(300);
+      totalFiles = myDFPlayer.readFileCounts();
+    }
+    if (totalFiles < 1) {
+      totalFiles = FALLBACK_TRACKS;      // still try to play
+      Serial.println("File count failed – using fallback");
+    }
     Serial.print("Files on SD: ");
     Serial.println(totalFiles);
   }
